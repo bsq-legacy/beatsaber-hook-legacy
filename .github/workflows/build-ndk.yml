@@ -10,6 +10,7 @@ on:
       - 'dev/*'
       - 'feat/*'
       - 'fix/*'
+      - '6.4*'
     paths-ignore:
       - '**.yml'
       - '!.github/workflows/build-ndk.yml'
