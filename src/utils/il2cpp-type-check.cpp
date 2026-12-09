@@ -122,7 +122,7 @@ namespace il2cpp_utils {
         auto klassType = RET_0_UNLESS(logger, GetSystemType(klass));
 
         // Call Type.MakeGenericType on it
-        auto arr = il2cpp_functions::array_new_specific(typ, args.size());
+        auto arr = il2cpp_functions::array_new(typ, args.size());
         if (!arr) {
             logger.error("[MakeGeneric] Failed to make new array with length: {}", args.size());
             return nullptr;
@@ -152,7 +152,7 @@ namespace il2cpp_utils {
         auto klassType = RET_0_UNLESS(logger, GetSystemType(klass));
 
         // Call Type.MakeGenericType on it
-        auto arr = il2cpp_functions::array_new_specific(typ, numTypes);
+        auto arr = il2cpp_functions::array_new(typ, numTypes);
         if (!arr) {
             logger.error("Failed to make new array with length: {}", numTypes);
             return nullptr;
