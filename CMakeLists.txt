@@ -106,13 +106,11 @@ add_library(
     target_link_options(${target} PRIVATE "-fuse-ld=ld")
 
     file(GLOB_RECURSE so_libs ${EXTERN_DIR}/libs/*.so)
-    file(GLOB_RECURSE a_libs ${EXTERN_DIR}/libs/*.a)
 
     target_link_libraries(
         ${target}
         PRIVATE
         ${so_libs}
-        ${a_libs}
     )
 
     target_include_directories(${target} PRIVATE ${EXTERN_DIR}/includes)

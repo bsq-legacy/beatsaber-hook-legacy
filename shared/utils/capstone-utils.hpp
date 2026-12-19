@@ -1,12 +1,18 @@
 #pragma once
 #include "../../shared/utils/utils.h"
-#include "capstone/shared/capstone/capstone.h"
-#include "capstone/shared/platform.h"
+#include "../legacy-capstone/shared/capstone/capstone.h"
 #include <array>
+#include <cstddef>
 #include <tuple>
 #include <optional>
 
 namespace cs {
+// Scotland2 supplies the legacy Capstone ABI. Both incompatible revisions report API 5.0.
+static_assert(ARM64_INS_B == 16 && sizeof(cs_detail) == 0x740 &&
+              offsetof(cs_detail, arm64.op_count) == 0x5e &&
+              offsetof(cs_detail, arm64.operands[0].imm) == 0x80,
+              "Capstone headers do not match Scotland2's legacy ARM64 ABI");
+
 csh getHandle();
 
 uint32_t* readb(const uint32_t* addr);

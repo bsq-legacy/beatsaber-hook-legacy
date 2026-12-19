@@ -52,7 +52,7 @@ This can be done either by building/downloading a version of [my modloader](http
 
 When building, you can use the `build.ps1` script, but you must first create an `ndkpath.txt` with your path to NDK. You should have at least NDK r23, as Clang 12 features are required.
 
-This library now also statically links against [capstone](https://github.com/aquynh/capstone) in order to perform _better_ instruction parsing. This CAN be removed, but note that many features will be broken or otherwise damaged.
+Run `git submodule update --init --recursive` before building. Scotland2 exports the Capstone functions used by the 6.4.x branch. The `shared/legacy-capstone` submodule pins the matching [v0.1.0 headers](https://github.com/sc2ad/capstone-qpm/tree/914496e27746bd307c712f5a979d71cea69ead2f). The QPM 1 package leaves the source branch unspecified, so a fresh restore can fetch incompatible headers even with a locked package version.
 
 There are a bunch of defines that can control the built code a bit, TODO add them all here as a list. (for now just read the locations of `#ifdef` or `#ifndef`)
 

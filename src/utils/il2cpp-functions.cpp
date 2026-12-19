@@ -4,7 +4,6 @@
 #include "../../shared/utils/hooking.hpp"
 #include "../../shared/utils/il2cpp-functions.hpp"
 #include "../../shared/utils/logging.hpp"
-#include "capstone/shared/capstone/capstone.h"
 
 #define API_INIT(rt, name, ...) rt(*il2cpp_functions::il2cpp_##name) __VA_ARGS__
 // All the fields...

@@ -1,3 +1,6 @@
 [submodule "rapidjson"]
 	path = shared/rapidjson
 	url = https://github.com/Tencent/rapidjson.git
+[submodule "shared/legacy-capstone"]
+	path = shared/legacy-capstone
+	url = https://github.com/sc2ad/capstone-qpm.git
