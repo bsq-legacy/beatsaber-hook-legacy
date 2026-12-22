@@ -244,7 +244,7 @@ static bool __fix_cond_comp_test_branch(instruction inpp, instruction outpp, con
             } //if
         } //if
 
-        (*outpp)[0] = (static_cast<uint32_t>(new_pc_offset << lsb) & ~lmask) | (ins & lmask);
+        (*outpp)[0] = ((static_cast<uint32_t>(new_pc_offset) << lsb) & ~lmask) | (ins & lmask);
         ++(*outpp);
     } //if
 

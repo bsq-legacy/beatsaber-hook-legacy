@@ -4,14 +4,15 @@
 #include "../shared/inline-hook/And64InlineHook.hpp"
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <sys/mman.h>
 
 #define CHECK(expr) do { if (!(expr)) { std::printf("FAIL line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
 
-using Function = int (*)();
+using Function = uint32_t (*)();
 static Function firstOrig, secondOrig;
-static int first() { return firstOrig() * 2; }
-static int second() { return secondOrig() + 3; }
+static uint32_t first() { return firstOrig() * 2; }
+static uint32_t second() { return secondOrig() + 3; }
 
 int main() {
     constexpr uint32_t nop = 0xd503201f;
@@ -95,7 +96,7 @@ int main() {
         pc[2] = ret;
         pc[3] = pc[4] = nop;
         flush(pc);
-        const int expected = reinterpret_cast<Function>(pc)();
+        const uint32_t expected = reinterpret_cast<Function>(pc)();
         auto* firstSaved = memory + 0x100; // nothing is mapped 1 MiB below this
         auto* secondSaved = memory + 0x200;
         CHECK(install(pc, reinterpret_cast<void*>(first), firstSaved));
@@ -111,22 +112,22 @@ int main() {
     pc[0] = 0x34000060; // cbz w0, pc + 12
     pc[1] = ret;
     pc[2] = 0x9c800000; // literal data
-    pc[3] = 0x10000000; // adr x0, pc + 12
+    pc[3] = 0x10000040; // adr x0, pc + 20
     pc[4] = ret;
     flush(pc);
     CHECK(install(pc, reinterpret_cast<void*>(first), memory + 0x300));
     CHECK(memory[0x300 + 2] == 0x9c800000);
-    CHECK(reinterpret_cast<uintptr_t (*)(int)>(memory + 0x300)(0) != 0);
+    CHECK(reinterpret_cast<uintptr_t (*)(int)>(memory + 0x300)(0) == reinterpret_cast<uintptr_t>(pc + 5));
     CHECK(reinterpret_cast<uintptr_t (*)(int)>(memory + 0x300)(7) == 7);
 
     // A BL relocated out of range becomes LDR X17 / ADR X30 / BR X17. Hooking that
     // trampoline can split it, and the jump back must then preserve X17.
+    auto* distant = static_cast<uint32_t*>(mmap(reinterpret_cast<char*>(memory) + 0x40000000, 4096,
+        PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    CHECK(distant != MAP_FAILED);
+    const auto distance = reinterpret_cast<intptr_t>(distant) - reinterpret_cast<intptr_t>(pc);
+    CHECK(distance > 0x10000000 || distance < -0x10000000);
     {
-        auto* distant = static_cast<uint32_t*>(mmap(reinterpret_cast<char*>(memory) + 0x40000000, 4096,
-            PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-        CHECK(distant != MAP_FAILED);
-        const auto distance = reinterpret_cast<intptr_t>(distant) - reinterpret_cast<intptr_t>(pc);
-        CHECK(distance > 0x10000000 || distance < -0x10000000);
         pc[0] = 0xa9bf7bfd; // stp x29, x30, [sp, #-16]!
         pc[1] = pc[2] = nop;
         pc[3] = 0x94000005; // bl pc + 32
@@ -154,6 +155,38 @@ int main() {
         flush(distant);
         CHECK(install(distant, reinterpret_cast<void*>(second), far));
         CHECK(reinterpret_cast<Function>(distant)() == 7 + 3);
+    }
+
+    // Backward references, from a trampoline that still reaches them and from one that does not.
+    for (auto* saved : {pc + 0x40, distant + 0x100}) {
+        auto imm19 = [](int words) { return (static_cast<uint32_t>(words) & 0x7ffff) << 5; };
+        auto* before = pc - 0x40;
+        before[0] = 0x528000e0; // mov w0, #7
+        before[1] = ret;
+        before[2] = 0x89abcdef;
+        before[3] = 0x01234567;
+        flush(before);
+        auto run = [&](uint32_t ins, uint64_t argument) {
+            pc[0] = 0xf100001f; // cmp x0, #0
+            pc[1] = ins;
+            pc[2] = ret;
+            pc[3] = nop;
+            flush(pc);
+            if (!install(pc, reinterpret_cast<void*>(first), saved)) return ~uint64_t{0};
+            return reinterpret_cast<uint64_t (*)(uint64_t)>(saved)(argument);
+        };
+
+        CHECK(run(0x54000000 | imm19(-0x41), 0) == 7); // b.eq
+        CHECK(run(0x54000000 | imm19(-0x41), 2) == 2);
+        CHECK(run(0xb4000000 | imm19(-0x41), 0) == 7); // cbz x0
+        CHECK(run(0xb4000000 | imm19(-0x41), 2) == 2);
+        CHECK(run(0x36000000 | (imm19(-0x41) & 0x7ffe0), 2) == 7); // tbz w0, #0
+        CHECK(run(0x36000000 | (imm19(-0x41) & 0x7ffe0), 1) == 1);
+        CHECK(run(0x18000000 | imm19(-0x3f), 0) == 0x89abcdef); // ldr w0
+        CHECK(run(0x58000000 | imm19(-0x3f), 0) == 0x0123456789abcdef); // ldr x0
+        CHECK(run(0x98000000 | imm19(-0x3f), 0) == 0xffffffff89abcdef); // ldrsw x0
+        for (uint32_t low = 0; low < 4; ++low) // adr x0, before + low
+            CHECK(run(0x10000000 | low << 29 | imm19(-0x41), 0) == reinterpret_cast<uintptr_t>(before) + low);
     }
 
     // A function starting on a page boundary must not need the following page.
