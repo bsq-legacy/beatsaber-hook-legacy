@@ -47,6 +47,15 @@
 # define  A64_LOGI(...)        ((void)0)
 #endif // NDEBUG
 typedef uint32_t *__restrict *__restrict instruction;
+
+// Sign-extend before scaling or adding to a 64-bit PC. An unsigned mask applied
+// after the shift used to turn a backwards literal load into a read 4 GiB ahead.
+template<unsigned bits>
+static constexpr int64_t signed_imm(uint32_t value)
+{
+    return static_cast<int32_t>(value << (32 - bits)) >> (32 - bits);
+}
+
 struct context
 {
     struct fix_info
@@ -68,6 +77,7 @@ struct context
     int64_t    basep;
     int64_t    endp;
     insns_info dat[A64_MAX_INSTRUCTIONS];
+    bool       x17_live;
 
     inline bool is_in_fixing_range(const int64_t absolute_addr) {
         return absolute_addr >= this->basep && absolute_addr < this->endp;
@@ -101,6 +111,22 @@ struct context
             f.bp = NULL;
         }
     }
+    // Relocated code loads X17 and branches to it a few instructions later. A hook on
+    // that code (INSTALL_HOOK_ORIG) can come in between, so keep X17 and use X16 then.
+    void track_x17(const uint32_t ins) {
+        if ((ins & 0xff00001fu) == 0x58000011u) { // LDR X17, literal
+            this->x17_live = true;
+        } else if (ins == 0xd61f0220u) { // BR X17
+            this->x17_live = false;
+        } //if
+    }
+    // outp + 2 must be 8-byte aligned
+    uint32_t *write_absolute_jump(uint32_t *outp, const int64_t target) const {
+        outp[0] = this->x17_live ? 0x58000050u : 0x58000051u; // LDR X16/X17, #0x8
+        outp[1] = this->x17_live ? 0xd61f0200u : 0xd61f0220u; // BR X16/X17
+        memcpy(outp + 2, &target, sizeof(target));
+        return outp + 4;
+    }
 };
 
 //-------------------------------------------------------------------------
@@ -131,10 +157,7 @@ static bool __fix_branch_imm(instruction inpp, instruction outpp, context *ctxp)
                         (*outpp)[0] = A64_NOP;
                         ctxp->reset_current_ins(current_idx, ++(*outpp));
                     } //if
-                    (*outpp)[0] = 0x58000051u; // LDR X17, #0x8
-                    (*outpp)[1] = 0xd61f0220u; // BR X17
-                    memcpy(*outpp + 2, &absolute_addr, sizeof(absolute_addr));
-                    *outpp += 4;
+                    *outpp = ctxp->write_absolute_jump(*outpp, absolute_addr);
                 } else {
                     if (b_aligned == true) {
                         (*outpp)[0] = A64_NOP;
@@ -198,7 +221,8 @@ static bool __fix_cond_comp_test_branch(instruction inpp, instruction outpp, con
     } //if
 
     intptr_t current_idx  = ctxp->get_and_set_current_index(*inpp, *outpp);
-    int64_t absolute_addr = reinterpret_cast<int64_t>(*inpp) + ((ins & ~lmask) >> (lsb - 2u));
+    const auto offset = lmask == lmask2 ? signed_imm<14>(ins >> lsb) : signed_imm<19>(ins >> lsb);
+    int64_t absolute_addr = reinterpret_cast<int64_t>(*inpp) + offset * 4;
     int64_t new_pc_offset = static_cast<int64_t>(absolute_addr - reinterpret_cast<int64_t>(*outpp)) >> 2; // shifted
     bool special_fix_type = ctxp->is_in_fixing_range(absolute_addr);
     if (!special_fix_type && llabs(new_pc_offset) >= (~lmask >> (lsb + 1))) {
@@ -208,10 +232,7 @@ static bool __fix_cond_comp_test_branch(instruction inpp, instruction outpp, con
         } //if
         (*outpp)[0] = (((8u >> 2u) << lsb) & ~lmask) | (ins & lmask); // B.C #0x8
         (*outpp)[1] = 0x14000005u; // B #0x14
-        (*outpp)[2] = 0x58000051u; // LDR X17, #0x8
-        (*outpp)[3] = 0xd61f0220u; // BR X17
-        memcpy(*outpp + 4, &absolute_addr, sizeof(absolute_addr));
-        *outpp += 6;
+        *outpp = ctxp->write_absolute_jump(*outpp + 2, absolute_addr);
     } else {
         if (special_fix_type) {
             intptr_t ref_idx = ctxp->get_ref_ins_index(absolute_addr);
@@ -223,7 +244,7 @@ static bool __fix_cond_comp_test_branch(instruction inpp, instruction outpp, con
             } //if
         } //if
 
-        (*outpp)[0] = (static_cast<uint32_t>(new_pc_offset << lsb) & ~lmask) | (ins & lmask);
+        (*outpp)[0] = ((static_cast<uint32_t>(new_pc_offset) << lsb) & ~lmask) | (ins & lmask);
         ++(*outpp);
     } //if
 
@@ -245,7 +266,6 @@ static bool __fix_loadlit(instruction inpp, instruction outpp, context *ctxp)
         return true;
     } //if
 
-    static constexpr uint32_t msb        = 8u;
     static constexpr uint32_t lsb        = 5u;
     static constexpr uint32_t mask_30    = 0x40000000u; // 0b01000000000000000000000000000000
     static constexpr uint32_t mask_31    = 0x80000000u; // 0b10000000000000000000000000000000
@@ -261,23 +281,20 @@ static bool __fix_loadlit(instruction inpp, instruction outpp, context *ctxp)
     // LDR Q0, #0 | 0b10011100000000000000000000000000 | 128-bit
     // INVALID    | 0b11011100000000000000000000000000 | may be 256-bit
 
-    uint32_t  mask     = mask_ldr;
     uintptr_t faligned = (ins & mask_30) ? 7u : 3u;
     if ((ins & mask_ldr) != op_ldr) {
-        mask = mask_ldrv;
         if (faligned != 7u)
             faligned = (ins & mask_31) ? 15u : 3u;
         if ((ins & mask_ldrv) != op_ldrv) {
             if ((ins & mask_ldrsw) != op_ldrsw) {
                 return false;
             } //if
-            mask     = mask_ldrsw;
-            faligned = 7u;
+            faligned = 3u; // LDRSW reads a 32-bit word, then sign-extends it.
         } //if
     } //if
 
     intptr_t current_idx  = ctxp->get_and_set_current_index(*inpp, *outpp);
-    int64_t absolute_addr = reinterpret_cast<int64_t>(*inpp) + ((static_cast<int32_t>(ins << msb) >> (msb + lsb - 2u)) & ~3u);
+    int64_t absolute_addr = reinterpret_cast<int64_t>(*inpp) + signed_imm<19>(ins >> lsb) * 4;
     int64_t new_pc_offset = static_cast<int64_t>(absolute_addr - reinterpret_cast<int64_t>(*outpp)) >> 2; // shifted
     bool special_fix_type = ctxp->is_in_fixing_range(absolute_addr);
     // special_fix_type may encounter issue when there are mixed data and code
@@ -290,7 +307,7 @@ static bool __fix_loadlit(instruction inpp, instruction outpp, context *ctxp)
         // Note that if memory at absolute_addr is writeable (non-const), we will fail to fetch it.
         // And what's worse, we may unexpectedly overwrite something if special_fix_type is true...
         uint32_t ns = static_cast<uint32_t>((faligned + 1) / sizeof(uint32_t));
-        (*outpp)[0] = (((8u >> 2u) << lsb) & ~mask) | (ins & lmask); // LDR #0x8
+        (*outpp)[0] = (2u << lsb) | (ins & lmask); // LDR #0x8
         (*outpp)[1] = 0x14000001u + ns; // B #0xc
         memcpy(*outpp + 2, reinterpret_cast<void *>(absolute_addr), faligned + 1);
         *outpp += 2 + ns;
@@ -302,7 +319,7 @@ static bool __fix_loadlit(instruction inpp, instruction outpp, context *ctxp)
         }
         ctxp->reset_current_ins(current_idx, *outpp);
 
-        (*outpp)[0] = (static_cast<uint32_t>(new_pc_offset << lsb) & ~mask) | (ins & lmask);
+        (*outpp)[0] = ((static_cast<uint32_t>(new_pc_offset) << lsb) & ~lmask) | (ins & lmask);
         ++(*outpp);
     } //if
 
@@ -316,24 +333,22 @@ static bool __fix_pcreladdr(instruction inpp, instruction outpp, context *ctxp)
 {
     // Load a PC-relative address into a register
     // http://infocenter.arm.com/help/topic/com.arm.doc.100069_0608_00_en/pge1427897645644.html
-    static constexpr uint32_t msb     = 8u;
     static constexpr uint32_t lsb     = 5u;
     static constexpr uint32_t mask    = 0x9f000000u; // 0b10011111000000000000000000000000
     static constexpr uint32_t rmask   = 0x0000001fu; // 0b00000000000000000000000000011111
     static constexpr uint32_t lmask   = 0xff00001fu; // 0b11111111000000000000000000011111
-    static constexpr uint32_t fmask   = 0x00ffffffu; // 0b00000000111111111111111111111111
     static constexpr uint32_t max_val = 0x001fffffu; // 0b00000000000111111111111111111111
     static constexpr uint32_t op_adr  = 0x10000000u; // "adr"  Rd, ADDR_PCREL21
     static constexpr uint32_t op_adrp = 0x90000000u; // "adrp" Rd, ADDR_ADRP
 
     const uint32_t ins = *(*inpp);
+    const int64_t immediate = signed_imm<19>(ins >> lsb) * 4 + ((ins >> 29) & 3u);
     intptr_t current_idx;
     switch (ins & mask) {
     case op_adr:
         {
             current_idx           = ctxp->get_and_set_current_index(*inpp, *outpp);
-            int64_t lsb_bytes     = static_cast<uint32_t>(ins << 1u) >> 30u;
-            int64_t absolute_addr = reinterpret_cast<int64_t>(*inpp) + (((static_cast<int32_t>(ins << msb) >> (msb + lsb - 2u)) & ~3u) | lsb_bytes);
+            int64_t absolute_addr = reinterpret_cast<int64_t>(*inpp) + immediate;
             int64_t new_pc_offset = static_cast<int64_t>(absolute_addr - reinterpret_cast<int64_t>(*outpp));
             bool special_fix_type = ctxp->is_in_fixing_range(absolute_addr);
             if (!special_fix_type && llabs(new_pc_offset) >= (max_val >> 1)) {
@@ -352,13 +367,13 @@ static bool __fix_pcreladdr(instruction inpp, instruction outpp, context *ctxp)
                     if (ref_idx <= current_idx) {
                         new_pc_offset = static_cast<int64_t>(ctxp->dat[ref_idx].ins - reinterpret_cast<int64_t>(*outpp));
                     } else {
-                        ctxp->insert_fix_map(ref_idx, *outpp, lsb, fmask);
+                        ctxp->insert_fix_map(ref_idx, *outpp, lsb, ~lmask);
                         new_pc_offset = 0;
                     } //if
                 } //if
 
                 // the lsb_bytes will never be changed, so we can use lmask to keep it
-                (*outpp)[0] = (static_cast<uint32_t>(new_pc_offset << (lsb - 2u)) & fmask) | (ins & lmask);
+                (*outpp)[0] = ((static_cast<uint32_t>(new_pc_offset >> 2) << lsb) & ~lmask) | (ins & lmask);
                 ++(*outpp);
             } //if
         }
@@ -366,32 +381,18 @@ static bool __fix_pcreladdr(instruction inpp, instruction outpp, context *ctxp)
     case op_adrp:
         {
             current_idx           = ctxp->get_and_set_current_index(*inpp, *outpp);
-            int32_t lsb_bytes     = static_cast<uint32_t>(ins << 1u) >> 30u;
-            int64_t absolute_addr = (reinterpret_cast<int64_t>(*inpp) & ~0xfffll) + ((((static_cast<int32_t>(ins << msb) >> (msb + lsb - 2u)) & ~3u) | lsb_bytes) << 12);
+            int64_t absolute_addr = (reinterpret_cast<int64_t>(*inpp) & ~0xfffll) + immediate * 4096;
             A64_LOGI("ins = 0x%.8X, pc = %p, abs_addr = %p",
                      ins, *inpp, reinterpret_cast<int64_t *>(absolute_addr));
-            if (ctxp->is_in_fixing_range(absolute_addr)) {
-                intptr_t ref_idx = ctxp->get_ref_ins_index(absolute_addr/* & ~3ull*/);
-                if (ref_idx > current_idx) {
-                    // the bottom 12 bits of absolute_addr are masked out,
-                    // so ref_idx must be less than or equal to current_idx!
-                    A64_LOGE("ref_idx must be less than or equal to current_idx!");
-                } //if
-
-                // *absolute_addr may be changed due to relocation fixing
-                A64_LOGI("What is the correct way to fix this?");
-                *(*outpp)++ = ins; // 0x90000000u;
-            } else {
-                if ((reinterpret_cast<uint64_t>(*outpp + 2) & 7u) != 0u) {
-                    (*outpp)[0] = A64_NOP;
-                    ctxp->reset_current_ins(current_idx, ++(*outpp));
-                } //if
-
-                (*outpp)[0] = 0x58000000u | (((8u >> 2u) << lsb) & ~mask) | (ins & rmask); // LDR #0x8
-                (*outpp)[1] = 0x14000003u; // B #0xc
-                memcpy(*outpp + 2, &absolute_addr, sizeof(absolute_addr)); // potential overflow?
-                *outpp += 4;
+            // ADRP refers to the original page, even when the entry starts on that page boundary.
+            if ((reinterpret_cast<uint64_t>(*outpp + 2) & 7u) != 0u) {
+                (*outpp)[0] = A64_NOP;
+                ctxp->reset_current_ins(current_idx, ++(*outpp));
             } //if
+            (*outpp)[0] = 0x58000040u | (ins & rmask); // LDR #0x8
+            (*outpp)[1] = 0x14000003u; // B #0xc
+            memcpy(*outpp + 2, &absolute_addr, sizeof(absolute_addr));
+            *outpp += 4;
         }
         break;
     default:
@@ -405,12 +406,45 @@ static bool __fix_pcreladdr(instruction inpp, instruction outpp, context *ctxp)
 
 //-------------------------------------------------------------------------
 #define __flush_cache(c, n)        __builtin___clear_cache(reinterpret_cast<char *>(c), reinterpret_cast<char *>(c) + n)
+// Hooked code and relocated prologues keep addresses and literals inline, after an
+// unconditional branch. Those words can decode as PC-relative instructions, so find
+// the ones that execute (bit n is word n) and leave the others alone.
+static uint32_t __find_code(const uint32_t *inp, int32_t count)
+{
+    uint32_t code = 1u, previous;
+    do {
+        previous = code;
+        for (int32_t i = 0; i < count; ++i) {
+            if (!(code & (1u << i))) continue;
+            const uint32_t ins = inp[i];
+            bool falls_through = true;
+            int64_t target     = i;
+            if ((ins & 0x7c000000u) == 0x14000000u) { // B, BL
+                target += signed_imm<26>(ins);
+                falls_through = (ins >> 31) != 0u;
+            } else if ((ins & 0xff000010u) == 0x54000000u || (ins & 0x7e000000u) == 0x34000000u) { // B.cond, CBZ, CBNZ
+                target += signed_imm<19>(ins >> 5);
+            } else if ((ins & 0x7e000000u) == 0x36000000u) { // TBZ, TBNZ
+                target += signed_imm<14>(ins >> 5);
+            } else if ((ins & 0xfebf0000u) == 0xd61f0000u) { // BR, RET and their authenticated forms
+                falls_through = false;
+            } //if
+            if (target >= 0 && target < count) code |= 1u << target;
+            if (falls_through && i + 1 < count) code |= 1u << (i + 1);
+        }
+    } while (code != previous);
+    return code;
+}
+
+//-------------------------------------------------------------------------
+
 static void __fix_instructions(uint32_t *__restrict inp, int32_t count, uint32_t *__restrict outp)
 {
     context ctx;
     ctx.basep = reinterpret_cast<int64_t>(inp);
     ctx.endp  = reinterpret_cast<int64_t>(inp + count);
     memset(ctx.dat, 0, sizeof(ctx.dat));
+    ctx.x17_live = false;
     static_assert(sizeof(ctx.dat) / sizeof(ctx.dat[0]) == A64_MAX_INSTRUCTIONS,
                   "please use A64_MAX_INSTRUCTIONS!");
 #ifndef NDEBUG
@@ -421,13 +455,16 @@ static void __fix_instructions(uint32_t *__restrict inp, int32_t count, uint32_t
 
     uint32_t *const outp_base = outp;
 
-    while (--count >= 0) {
-        if (__fix_branch_imm(&inp, &outp, &ctx)) continue;
-        if (__fix_cond_comp_test_branch(&inp, &outp, &ctx)) continue;
-        if (__fix_loadlit(&inp, &outp, &ctx)) continue;
-        if (__fix_pcreladdr(&inp, &outp, &ctx)) continue;
+    for (uint32_t code = __find_code(inp, count); --count >= 0; code >>= 1) {
+        if (code & 1u) {
+            ctx.track_x17(*inp);
+            if (__fix_branch_imm(&inp, &outp, &ctx)) continue;
+            if (__fix_cond_comp_test_branch(&inp, &outp, &ctx)) continue;
+            if (__fix_loadlit(&inp, &outp, &ctx)) continue;
+            if (__fix_pcreladdr(&inp, &outp, &ctx)) continue;
+        } //if
 
-        // without PC-relative offset
+        // data, or without PC-relative offset
         ctx.process_fix_map(ctx.get_and_set_current_index(inp, outp));
         *(outp++) = *(inp++);
     }
@@ -440,10 +477,7 @@ static void __fix_instructions(uint32_t *__restrict inp, int32_t count, uint32_t
             outp[0] = A64_NOP;
             ++outp;
         } //if
-        outp[0] = 0x58000051u; // LDR X17, #0x8
-        outp[1] = 0xd61f0220u; // BR X17
-        *reinterpret_cast<int64_t *>(outp + 2) = callback;
-        outp += 4;
+        outp = ctx.write_absolute_jump(outp, callback);
     } else {
         outp[0] = 0x14000000u | (pc_offset & mask); // "B" ADDR_PCREL26
         ++outp;
@@ -472,7 +506,7 @@ extern "C" {
 #define __predict_true(exp)        __builtin_expect((exp) != 0, 1)
 
 #define __make_rwx(p, n)           ::mprotect(__ptr_align(p), \
-                                              __page_align(__uintval(p) + n) != __page_align(__uintval(p)) ? __page_align(n) + __page_size : __page_align(n), \
+                                              __page_align(__uintval(p) + (n)) - __align_down(__uintval(p), __page_size), \
                                               PROT_READ | PROT_WRITE | PROT_EXEC)
 
     //-------------------------------------------------------------------------
@@ -510,6 +544,21 @@ extern "C" {
 
     //-------------------------------------------------------------------------
 
+    // Keep the jump layout used by existing 6.4.x mods. Its last two words are
+    // a pointer, never instructions, even when they happen to decode as a load.
+    static constexpr uint32_t load_target = 0x58000051u; // LDR X17, #8
+    static constexpr uint32_t branch_target = 0xd61f0220u; // BR X17
+
+    static void write_jump(uint32_t *entry, uintptr_t target)
+    {
+        auto *p = entry;
+        if (__uintval(p) & 7u) *p++ = A64_NOP;
+        p[0] = load_target;
+        p[1] = branch_target;
+        memcpy(p + 2, &target, sizeof(target));
+        __flush_cache(entry, (p + 4 - entry) * sizeof(uint32_t));
+    }
+
     A64_JNIEXPORT void *A64HookFunctionV(void *const symbol, void *const replace,
                                          void *const rwx, const uintptr_t rwx_size)
     {
@@ -522,24 +571,24 @@ extern "C" {
                 //  LOGW("rwx size is too small to hold %u bytes backup instructions!", count * 10u);
                 return NULL;
             } //if
-            __fix_instructions(original, count, trampoline);
+            const auto *jump = original + (count - 4);
+            if ((count == 4 || original[0] == A64_NOP) && jump[0] == load_target && jump[1] == branch_target) {
+                uintptr_t previous;
+                memcpy(&previous, jump + 2, sizeof(previous));
+                write_jump(trampoline, previous);
+            } else {
+                __fix_instructions(original, count, trampoline);
+            }
         } //if
 
-        if (__make_rwx(original, 5 * sizeof(uint32_t)) == 0) {
-            if (count == 5) {
-                original[0] = A64_NOP;
-                ++original;
-            } //if
-            original[0] = 0x58000051u; // LDR X17, #0x8
-            original[1] = 0xd61f0220u; // BR X17
-            *reinterpret_cast<int64_t *>(original + 2) = __intval(replace);
-            __flush_cache(symbol, 5 * sizeof(uint32_t));
+        if (__make_rwx(original, count * sizeof(uint32_t)) == 0) {
+            write_jump(original, __uintval(replace));
 
             A64_LOGI("inline hook %p->%p successfully! %zu bytes overwritten",
-                        symbol, replace, 5 * sizeof(uint32_t));
+                        symbol, replace, count * sizeof(uint32_t));
         } else {
             A64_LOGE("mprotect failed with errno = %d, p = %p, size = %zu",
-                        errno, original, 5 * sizeof(uint32_t));
+                        errno, original, count * sizeof(uint32_t));
             trampoline = NULL;
         } //if
 
